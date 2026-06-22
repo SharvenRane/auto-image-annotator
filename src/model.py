@@ -1,53 +1,73 @@
+"""A small model wrapper around a torch linear classifier.
+
+The wrapper hides training and inference behind a clean interface so the
+annotator does not care what model produced the probabilities. Swapping in a
+deeper network or a pretrained backbone would only touch this file.
 """
-Auto Image Annotator - Model Architecture
-"""
+
+from __future__ import annotations
+
+import numpy as np
 import torch
-import torch.nn as nn
-import timm
-from einops import rearrange
+from torch import nn
 
 
-class AutoImageAnnotator(nn.Module):
-    """
-    Main model for auto image annotator.
-    """
+def softmax(logits: np.ndarray) -> np.ndarray:
+    """Numerically stable softmax over the last axis."""
+    logits = np.asarray(logits, dtype=np.float64)
+    shifted = logits - logits.max(axis=-1, keepdims=True)
+    exp = np.exp(shifted)
+    return exp / exp.sum(axis=-1, keepdims=True)
 
-    def __init__(self, config):
-        super().__init__()
-        self.config = config
-        self.encoder = timm.create_model(
-            config.backbone,
-            pretrained=config.pretrained,
-            features_only=True
+
+class LinearClassifier:
+    """A logistic regression style classifier trained with plain SGD."""
+
+    def __init__(self, dim: int, n_classes: int, seed: int = 0):
+        torch.manual_seed(seed)
+        self.dim = int(dim)
+        self.n_classes = int(n_classes)
+        self._net = nn.Linear(self.dim, self.n_classes)
+        self._fitted = False
+
+    def fit(
+        self,
+        x: np.ndarray,
+        y: np.ndarray,
+        epochs: int = 200,
+        lr: float = 0.1,
+        weight_decay: float = 1e-4,
+    ) -> "LinearClassifier":
+        """Train the linear layer on CPU with cross entropy loss."""
+        xt = torch.as_tensor(np.asarray(x), dtype=torch.float32)
+        yt = torch.as_tensor(np.asarray(y), dtype=torch.long)
+
+        opt = torch.optim.Adam(
+            self._net.parameters(), lr=lr, weight_decay=weight_decay
         )
-        self.head = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1),
-            nn.Flatten(),
-            nn.Linear(self.encoder.feature_info[-1]["num_chs"], config.num_classes)
-        )
+        loss_fn = nn.CrossEntropyLoss()
 
-    def forward(self, x):
-        features = self.encoder(x)
-        out = self.head(features[-1])
-        return out
+        self._net.train()
+        for _ in range(int(epochs)):
+            opt.zero_grad()
+            logits = self._net(xt)
+            loss = loss_fn(logits, yt)
+            loss.backward()
+            opt.step()
 
-    def extract_features(self, x):
-        features = self.encoder(x)
-        pooled = nn.functional.adaptive_avg_pool2d(features[-1], 1)
-        return pooled.flatten(1)
+        self._fitted = True
+        return self
 
+    def predict_proba(self, x: np.ndarray) -> np.ndarray:
+        """Return class probabilities of shape (n, n_classes)."""
+        if not self._fitted:
+            raise RuntimeError("model is not fitted; call fit first")
+        xt = torch.as_tensor(np.asarray(x), dtype=torch.float32)
+        self._net.eval()
+        with torch.no_grad():
+            logits = self._net(xt).cpu().numpy()
+        return softmax(logits)
 
-def build_model(config):
-    model = AutoImageAnnotator(config)
-    if config.get("checkpoint"):
-        state = torch.load(config.checkpoint, map_location="cpu")
-        model.load_state_dict(state["model"])
-    return model
-
-# update 2
-
-# update 6
-
-# update 9
-
-# update 11
+    def predict(self, x: np.ndarray) -> np.ndarray:
+        """Return the argmax class label for each row."""
+        return self.predict_proba(x).argmax(axis=-1).astype(np.int64)
